@@ -235,14 +235,30 @@ SV.limit = function (chs, sr, ceilDb) {
   }
 };
 SV.master = function (chs, sr, target, ceiling) {
-  let L = SV.lufs(chs, sr);
-  for (let pass = 0; pass < 3; pass++) {
-    const gain = dbToLin(clamp(target - L, -40, 40));
-    for (const x of chs) for (let i = 0; i < x.length; i++) x[i] *= gain;
-    SV.limit(chs, sr, ceiling - 0.35);
-    L = SV.lufs(chs, sr);
-    if (Math.abs(target - L) < 0.25) break;
+  // Find the gain that lands on the target AFTER limiting (peaky voices lose loudness in the limiter):
+  // each try = original x gain -> limiter -> measure; secant steps between tries, at most 7.
+  const src = chs.map((x) => Float32Array.from(x)), L0 = SV.lufs(src, sr);
+  const tryGain = (gDb) => {
+    const g = dbToLin(gDb), out = src.map((x) => { const y = new Float32Array(x.length); for (let i = 0; i < x.length; i++) y[i] = x[i] * g; return y; });
+    SV.limit(out, sr, ceiling - 0.35);
+    return { gDb, out, L: SV.lufs(out, sr) };
+  };
+  const g0 = clamp(target - L0, -40, 40), lo = g0 - 6, hi = g0 + 18;
+  let a = tryGain(g0), best = a;
+  if (Math.abs(a.L - target) > 0.2) {
+    let b = tryGain(clamp(g0 + (target - a.L) * 1.5, lo, hi));
+    for (let k = 0; k < 6; k++) {
+      if (Math.abs(b.L - target) < Math.abs(best.L - target)) best = b;
+      if (Math.abs(b.L - target) <= 0.2) break;
+      const slope = (b.L - a.L) / (b.gDb - a.gDb || 1e-9);
+      const next = clamp(b.gDb + (target - b.L) / (slope > 0.05 ? slope : 0.3), lo, hi);
+      if (Math.abs(next - b.gDb) < 0.01) break;
+      a = b; b = tryGain(next);
+    }
+    if (Math.abs(b.L - target) < Math.abs(best.L - target)) best = b;
   }
+  best.out.forEach((y, c) => chs[c].set(y));
+  let L = best.L;
   let tp = SV.truePeak(chs);
   if (tp > ceiling) { const g = dbToLin(ceiling - tp - 0.02); for (const x of chs) for (let i = 0; i < x.length; i++) x[i] *= g; tp = SV.truePeak(chs); L = SV.lufs(chs, sr); }
   return { lufs: L, truePeak: tp };
